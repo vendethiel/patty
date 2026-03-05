@@ -349,6 +349,12 @@ suite "pattern matching":
 
    discard Acc[int](nil)
 
+ test "common fields":
+   variant SetColor:
+     color: uint32
+     Circle(r: float)
+     Rectangle(w: float, h: float)
+
  test "matching inside generic context":
    variant Foo:
      mkA

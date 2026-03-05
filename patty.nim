@@ -35,21 +35,38 @@ proc getFields(n: NimNode, pub: bool): seq[tuple[name, ty: NimNode]] =
     else:
       error("Invalid field declaration:" & $(toStrLit(e)))
   if identsWithoutTypeDec.len > 0:
-    error("Invalid ADT case: " & $(toStrLit(n)) & n.treeRepr)
+    error("Invalid ADT case in getFields: " & $(toStrLit(n)) & n.treeRepr)
+
+proc getCommonField(n: NimNode): NimNode =
+  result = newNimNode(nnkEmpty)
+  if n.kind != nnkCall or len(n) != 2:
+    return
+  if n[1].kind != nnkStmtList or len(n[1]) != 1:
+    return
+  if n[0].kind != nnkIdent or n[1][0].kind != nnkIdent:
+    return
+  result = newNimNode(nnkIdentDefs)
+  result.add(n[0])
+  result.add(n[1][0])
+  result.add(newNimNode(nnkEmpty))
 
 proc enumsIn(n: NimNode): seq[NimNode] =
   result = @[]
   for c in children(n):
-    if c.kind == nnkObjConstr or c.kind == nnkCall:
+    # skip calls that look like `field: type`, only take Ctor(..., field: type)
+    if c.kind == nnkObjConstr or (c.kind == nnkCall and c.last.kind == nnkExprColonExpr):
       let id = c[0]
       id.expectKind(nnkIdent)
       result.add(id)
     elif c.kind == nnkIdent:
       result.add(c)
+    # skip common fields
+    elif c.kind == nnkCall:
+      discard
     elif c.kind == nnkCommentStmt:
       discard
     else:
-      error("Invalid ADT case: " & $(toStrLit(c)))
+      error("Invalid ADT case in enumsIn: " & $(toStrLit(c)))
 
 proc newEnum(name: NimNode, idents: seq[NimNode]): NimNode =
   result = newNimNode(nnkTypeDef).add(
@@ -62,20 +79,26 @@ proc newEnum(name: NimNode, idents: seq[NimNode]): NimNode =
   result.add(choices)
 
 proc makeBranch(base, n: NimNode, pub: bool): NimNode =
-  result = newNimNode(nnkOfBranch)
-  if n.kind == nnkObjConstr or n.kind == nnkCall:
+  result = newNimNode(nnkEmpty)
+  # skip calls that look like `field: type`, only take Ctor(..., field: type)
+  if n.kind == nnkObjConstr or (n.kind == nnkCall and n.last.kind == nnkExprColonExpr):
+    result = newNimNode(nnkOfBranch)
     let id = newNimNode(nnkDotExpr).add(base, n[0])
     var
       list = newNimNode(nnkRecList)
     for field in getFields(n, pub):
       list.add(newIdentDefs(field.name, field.ty))
     result.add(id, list)
+  elif n.kind == nnkCall:
+    # a call that doesn't have a colon expr is a common field, skip it for branches
+    discard
   elif n.kind == nnkIdent:
+    result = newNimNode(nnkOfBranch)
     result.add(newNimNode(nnkDotExpr).add(base, n), newNimNode(nnkRecList).add(newNilLit()))
   elif n.kind == nnkCommentStmt:
     discard
   else:
-    error("Invalid ADT case: " & $(toStrLit(n)))
+    error("Invalid ADT case in makeBranch: " & $(toStrLit(n)))
 
 proc makeGenerics(e: NimNode): NimNode =
   e.expectKinds(nnkIdent, nnkBracketExpr)
@@ -113,11 +136,19 @@ proc defineTypes(e, body: NimNode, pub: bool = false): NimNode =
     tp = if pub: postfix(typeName, "*") else: typeName
     disc = if pub: postfix(ident("kind"), "*") else: ident("kind")
 
+  var recList = newNimNode(nnkRecList)
+
+  # Add common fields
+  for child in children(body):
+    recList.add(getCommonField(child))
+
   # Then we put the actual type we are defining
   var cases = newNimNode(nnkRecCase).add(newIdentDefs(disc, enumName))
   for child in children(body):
-    if child.kind != nnkCommentStmt:
-      cases.add(makeBranch(enumName, child, pub))
+    let c = makeBranch(enumName, child, pub)
+    if c.kind != nnkEmpty:
+      cases.add(c)
+  recList.add(cases)
 
   let definedType = newNimNode(nnkTypeDef).add(
     tp,
@@ -125,7 +156,7 @@ proc defineTypes(e, body: NimNode, pub: bool = false): NimNode =
     newNimNode(nnkObjectTy).add(
       newEmptyNode(),
       newEmptyNode(),
-      newNimNode(nnkRecList).add(cases)
+      recList
     )
   )
 
@@ -140,8 +171,9 @@ proc defineConstructor(e, n: NimNode, pub: bool = false): NimNode =
     else: e[0]               # generic case
   typeName.expectKind(nnkIdent)
   let base = ident($(typeName)) & enumSuffix
-
-  if n.kind == nnkObjConstr or n.kind == nnkCall:
+  let isCtor =
+    n.kind == nnkObjConstr or (n.kind == nnkCall and (len(n) == 1 or n.last.kind == nnkExprColonExpr))
+  if isCtor:
     var params = @[e.copyNimTree]
     for field in getFields(n, false):
       params.add(newIdentDefs(field.name, field.ty))
@@ -164,6 +196,8 @@ proc defineConstructor(e, n: NimNode, pub: bool = false): NimNode =
     )
     result.pragma = newNimNode(nnkPragma).add(ident("used"))
     result[2] = makeGenerics(e)
+  elif n.kind == nnkCall:
+    result = newNimNode(nnkEmpty)
   elif n.kind == nnkIdent:
     var constr = newNimNode(nnkObjConstr).add(
       e.copyNimTree, newColonExpr(ident("kind"), newNimNode(nnkDotExpr).add(base, n)))
@@ -176,7 +210,7 @@ proc defineConstructor(e, n: NimNode, pub: bool = false): NimNode =
     result.pragma = newNimNode(nnkPragma).add(ident("used"))
     result[2] = makeGenerics(e)
   else:
-      error("Invalid ADT case: " & $(toStrLit(n)))
+    error("Invalid ADT case in defineConstructor: " & $(toStrLit(n)))
 
 proc eqFor(e, n: NimNode): NimNode =
   e.expectKinds(nnkIdent, nnkBracketExpr)
@@ -203,7 +237,7 @@ proc eqFor(e, n: NimNode): NimNode =
     result = newNimNode(nnkOfBranch).add(newNimNode(nnkDotExpr).add(base, n))
     result.add(newStmtList(newNimNode(nnkReturnStmt).add(ident("true"))))
   else:
-    error("Invalid ADT case: " & $(toStrLit(n)))
+    error("Invalid ADT case in eqFor: " & $(toStrLit(n)))
 
 
 proc defineEquality(tp, body: NimNode, pub: bool = false): NimNode =
